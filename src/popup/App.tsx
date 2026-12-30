@@ -381,7 +381,7 @@ export default function App() {
         <button
           type="button"
           className="secondary-btn"
-          onClick={() => openUrl(`${INKNODE_APP_URL}/write`)}
+          onClick={() => openUrl(`${INKNODE_APP_URL}/write?new=1`)}
         >
           New Draft ↗
         </button>
