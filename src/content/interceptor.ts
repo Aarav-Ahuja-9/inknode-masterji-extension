@@ -13,11 +13,20 @@ interface CachedEntry {
   cohort?: string | null;
   categoryTag?: string | null;
   dueDate?: string | null;
+  submissionsCount?: number;
+  isSubmitted?: boolean;
   guidelinesText?: string;
   topicsToCover?: string[];
   suggestions?: SuggestionEntry[];
   diagramIdeas?: string[];
   raw?: unknown;
+}
+
+interface CapturedBlogsRequest {
+  url: string;
+  method: string;
+  headers?: Record<string, string>;
+  capturedAt: string;
 }
 
 export {};
@@ -26,6 +35,7 @@ declare global {
   interface Window {
     __INKNODE_MASTERJI_CACHE__?: Record<string, CachedEntry>;
     __INKNODE_CAPTURED_BLOGS__?: CachedEntry[];
+    __INKNODE_LAST_BLOGS_REQUEST__?: CapturedBlogsRequest;
   }
 }
 
@@ -141,6 +151,29 @@ declare global {
             ? obj.due_date
             : null;
 
+    const rawSubmissionsCount =
+      typeof obj.submissionsCount === "number"
+        ? obj.submissionsCount
+        : typeof obj.submissionCount === "number"
+          ? obj.submissionCount
+          : typeof obj.submissions_count === "number"
+            ? obj.submissions_count
+            : typeof obj.totalSubmissions === "number"
+              ? obj.totalSubmissions
+              : Array.isArray(obj.submissions)
+                ? obj.submissions.length
+                : typeof obj.submissions === "number"
+                  ? obj.submissions
+                  : 0;
+
+    const statusStr = typeof obj.status === "string" ? obj.status.toLowerCase() : "";
+    const isSubmitted =
+      rawSubmissionsCount > 0 ||
+      obj.isSubmitted === true ||
+      obj.submitted === true ||
+      obj.hasSubmitted === true ||
+      statusStr === "submitted";
+
     const key = id || title.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 64);
 
     return {
@@ -149,6 +182,8 @@ declare global {
       cohort,
       categoryTag: categoryTag?.trim() || null,
       dueDate,
+      submissionsCount: rawSubmissionsCount,
+      isSubmitted,
       guidelinesText,
       topicsToCover,
       suggestions,
@@ -190,13 +225,64 @@ declare global {
     }
 
     if (updated) {
-      // Merge with previously captured blogs so pagination/tabs accumulate cleanly
-      const prev = Array.isArray(window.__INKNODE_CAPTURED_BLOGS__)
+      // Accumulate & deduplicate across paginated fetches by id OR normalized title
+      let prev: CachedEntry[] = Array.isArray(window.__INKNODE_CAPTURED_BLOGS__)
         ? window.__INKNODE_CAPTURED_BLOGS__
         : [];
+      if (prev.length === 0) {
+        try {
+          const saved = sessionStorage.getItem("inknode:captured_blogs");
+          if (saved) {
+            const parsed = JSON.parse(saved);
+            if (Array.isArray(parsed)) prev = parsed as CachedEntry[];
+          }
+        } catch {
+          // Ignore storage read errors
+        }
+      }
+
+      const normTitle = (t: string) => t.toLowerCase().replace(/\s+/g, " ").trim();
       const mergedMap = new Map<string, CachedEntry>();
-      for (const entry of prev) mergedMap.set(entry.id, entry);
-      for (const entry of capturedList) mergedMap.set(entry.id, entry);
+      const titleToKey = new Map<string, string>();
+
+      const upsert = (entry: CachedEntry) => {
+        const tk = entry.title ? normTitle(entry.title) : "";
+        const existingKey = mergedMap.has(entry.id)
+          ? entry.id
+          : tk && titleToKey.has(tk)
+            ? titleToKey.get(tk)!
+            : entry.id;
+        const prevEntry = mergedMap.get(existingKey);
+        const combined: CachedEntry = prevEntry
+          ? {
+              ...prevEntry,
+              ...entry,
+              submissionsCount: Math.max(
+                prevEntry.submissionsCount ?? 0,
+                entry.submissionsCount ?? 0,
+              ),
+              isSubmitted: Boolean(prevEntry.isSubmitted || entry.isSubmitted),
+              guidelinesText: entry.guidelinesText || prevEntry.guidelinesText,
+              topicsToCover:
+                entry.topicsToCover && entry.topicsToCover.length > 0
+                  ? entry.topicsToCover
+                  : prevEntry.topicsToCover,
+              suggestions:
+                entry.suggestions && entry.suggestions.length > 0
+                  ? entry.suggestions
+                  : prevEntry.suggestions,
+              diagramIdeas:
+                entry.diagramIdeas && entry.diagramIdeas.length > 0
+                  ? entry.diagramIdeas
+                  : prevEntry.diagramIdeas,
+            }
+          : entry;
+        mergedMap.set(existingKey, combined);
+        if (tk) titleToKey.set(tk, existingKey);
+      };
+
+      for (const entry of prev) upsert(entry);
+      for (const entry of capturedList) upsert(entry);
       const merged = Array.from(mergedMap.values());
       window.__INKNODE_CAPTURED_BLOGS__ = merged;
 
@@ -217,6 +303,31 @@ declare global {
     }
   }
 
+  function recordBlogsRequest(url: string, init?: RequestInit) {
+    try {
+      const headersObj: Record<string, string> = {};
+      if (init?.headers) {
+        const h = new Headers(init.headers);
+        h.forEach((value, key) => {
+          // Avoid logging sensitive cookie values into sessionStorage
+          if (key.toLowerCase() !== "cookie") {
+            headersObj[key] = value;
+          }
+        });
+      }
+      const reqMeta: CapturedBlogsRequest = {
+        url,
+        method: (init?.method || "GET").toUpperCase(),
+        headers: headersObj,
+        capturedAt: new Date().toISOString(),
+      };
+      window.__INKNODE_LAST_BLOGS_REQUEST__ = reqMeta;
+      sessionStorage.setItem("inknode:last_blogs_request", JSON.stringify(reqMeta));
+    } catch {
+      // Never break host requests
+    }
+  }
+
   // Intercept window.fetch
   const originalFetch = window.fetch.bind(window);
   window.fetch = async function patchedFetch(input: RequestInfo | URL, init?: RequestInit) {
@@ -224,6 +335,7 @@ declare global {
     try {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (/\/blogs?\b/i.test(url)) {
+        recordBlogsRequest(url, init);
         const clone = response.clone();
         const contentType = clone.headers.get("content-type") ?? "";
         if (contentType.includes("application/json")) {

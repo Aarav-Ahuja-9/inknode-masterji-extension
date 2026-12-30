@@ -92,6 +92,8 @@ export interface CachedMasterjiBlog {
   cohort?: string | null;
   categoryTag?: string | null;
   dueDate?: string | null;
+  submissionsCount?: number;
+  isSubmitted?: boolean;
   guidelinesText?: string;
   topicsToCover?: string[];
   suggestions?: SuggestionItem[];

@@ -9,6 +9,7 @@
     "https://*.masterji.co/*",
     "https://write-inknode.vercel.app/*",
     "https://inknode.online/*",
+    "https://*.inknode.online/*",
     "https://inknode-masterji-server.vercel.app/*",
     "http://localhost:*/*"
   ],
@@ -47,7 +48,8 @@
     {
       "matches": [
         "https://write-inknode.vercel.app/*",
-        "https://inknode.online/*"
+        "https://inknode.online/*",
+        "https://*.inknode.online/*"
       ],
       "js": ["src/content/inknode.ts"],
       "run_at": "document_idle"

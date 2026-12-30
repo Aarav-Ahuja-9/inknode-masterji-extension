@@ -800,6 +800,172 @@ function createShadowMount(host: HTMLElement): { root: ReturnType<typeof createR
   return { root: createRoot(container), shadow };
 }
 
+function getActiveTabTotalCount(): number | null {
+  // Prefer explicitly selected tab button (e.g., "Live (64)")
+  const selected = document.querySelectorAll<HTMLElement>(
+    '[role="tab"][aria-selected="true"], [data-selected="true"], button[aria-pressed="true"]',
+  );
+  for (const el of selected) {
+    const match = (el.textContent || "").match(/\(\s*(\d+)\s*\)/);
+    if (match) return parseInt(match[1], 10);
+  }
+
+  // Fallback: scan tab labels like Live (64) / Upcoming (N) / Past (N)
+  const tabs = document.querySelectorAll<HTMLElement>('button, [role="tab"]');
+  for (const el of tabs) {
+    const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
+    const match = txt.match(/^Live\s*\(\s*(\d+)\s*\)$/i);
+    if (match) return parseInt(match[1], 10);
+  }
+  return null;
+}
+
+function findScrollableListContainer(): HTMLElement | null {
+  const candidates = Array.from(
+    document.querySelectorAll<HTMLElement>(
+      "div, section, main, article, [data-radix-scroll-area-viewport]",
+    ),
+  );
+  let best: HTMLElement | null = null;
+  let bestDelta = 0;
+
+  for (const el of candidates) {
+    if (el === document.body || el === document.documentElement) continue;
+    if (el.closest("[data-inknode-injected], [data-inknode-card-pill]")) continue;
+    if (el.scrollHeight <= el.clientHeight + 20) continue;
+    const style = window.getComputedStyle(el);
+    if (!/(auto|scroll)/.test(style.overflowY)) continue;
+    const delta = el.scrollHeight - el.clientHeight;
+    if (delta > bestDelta) {
+      bestDelta = delta;
+      best = el;
+    }
+  }
+  return best;
+}
+
+interface ProgressiveScrapeResult {
+  collected: Map<string, MasterjiAssignmentPayload>;
+  submittedTitles: Set<string>;
+}
+
+async function loadAllPaginatedCards(): Promise<ProgressiveScrapeResult> {
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const normalizeTitleKey = (t: string) => t.toLowerCase().replace(/\s+/g, " ").trim();
+
+  const targetTotal = getActiveTabTotalCount();
+  const innerContainer = findScrollableListContainer();
+  const scroller =
+    innerContainer ||
+    (document.scrollingElement as HTMLElement | null) ||
+    document.documentElement;
+  const initialScrollTop = innerContainer ? innerContainer.scrollTop : window.scrollY;
+
+  const collected = new Map<string, MasterjiAssignmentPayload>();
+  const submittedTitles = new Set<string>();
+
+  const harvestVisibleCards = () => {
+    const cards = getMasterJiCards();
+    for (const cardInfo of cards) {
+      const tk = normalizeTitleKey(cardInfo.title);
+      if (cardInfo.isSubmitted) {
+        submittedTitles.add(tk);
+        continue;
+      }
+      const domPayload = extractCardPayload(cardInfo.cardEl);
+      domPayload.title = cardInfo.title || domPayload.title;
+      domPayload.cohort = cardInfo.cohort || domPayload.cohort;
+      const key = domPayload.masterjiAssignmentId || tk;
+      if (!key) continue;
+      if (!collected.has(key)) {
+        collected.set(key, domPayload);
+      } else {
+        const prev = collected.get(key)!;
+        collected.set(key, {
+          ...prev,
+          ...domPayload,
+          guidelinesText:
+            domPayload.guidelinesText &&
+            domPayload.guidelinesText.length > (prev.guidelinesText || "").length
+              ? domPayload.guidelinesText
+              : prev.guidelinesText,
+          diagramIdeas:
+            domPayload.diagramIdeas && domPayload.diagramIdeas.length > 0
+              ? domPayload.diagramIdeas
+              : prev.diagramIdeas,
+        });
+      }
+    }
+  };
+
+  // Harvest whatever is already mounted before scrolling
+  harvestVisibleCards();
+
+  let bottomHits = 0;
+  let lastTop = -1;
+  const STEP_PX = 400;
+  const MAX_STEPS = 80;
+
+  for (let step = 0; step < MAX_STEPS; step++) {
+    if (
+      targetTotal !== null &&
+      collected.size + submittedTitles.size >= targetTotal
+    ) {
+      break;
+    }
+
+    // 1. Click a "Load More" / "Show More" button if present
+    const loadMoreBtn = Array.from(document.querySelectorAll<HTMLElement>("button")).find((btn) => {
+      if (btn.closest("[data-inknode-injected], [data-inknode-card-pill]")) return false;
+      const label = (btn.textContent || "").replace(/\s+/g, " ").trim();
+      return /^(?:load|show)\s+more$/i.test(label) && !(btn as HTMLButtonElement).disabled;
+    });
+
+    if (loadMoreBtn) {
+      loadMoreBtn.click();
+      await wait(300);
+      scheduleScan();
+      harvestVisibleCards();
+      bottomHits = 0;
+      continue;
+    }
+
+    const currentTop = innerContainer ? innerContainer.scrollTop : window.scrollY;
+    const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    const nextTop = Math.min(maxTop, currentTop + STEP_PX);
+
+    if (innerContainer) {
+      innerContainer.scrollTop = nextTop;
+    } else {
+      window.scrollTo({ top: nextTop, behavior: "auto" });
+    }
+
+    await wait(200);
+    scheduleScan();
+    harvestVisibleCards();
+
+    const afterTop = innerContainer ? innerContainer.scrollTop : window.scrollY;
+    const atBottom = afterTop + scroller.clientHeight >= scroller.scrollHeight - 8;
+
+    if (atBottom || afterTop === lastTop) {
+      bottomHits += 1;
+      if (bottomHits >= 2) break;
+    } else {
+      bottomHits = 0;
+    }
+    lastTop = afterTop;
+  }
+
+  // Smoothly restore the user's original scroll position
+  if (innerContainer) {
+    innerContainer.scrollTo({ top: initialScrollTop, behavior: "smooth" });
+  } else {
+    window.scrollTo({ top: initialScrollTop, behavior: "smooth" });
+  }
+
+  return { collected, submittedTitles };
+}
+
 function ImportAllButton({ heightPx }: { heightPx: number }) {
   const [loading, setLoading] = useState(false);
 
@@ -808,16 +974,32 @@ function ImportAllButton({ heightPx }: { heightPx: number }) {
     isBatchImporting = true;
     setLoading(true);
     try {
-      // Re-run card discovery live at click time (DOM + intercepted API payload)
+      showToast("Scanning all assignments (scrolling page)...", "ok");
+      const { collected: scrolledCards, submittedTitles: scrolledSubmitted } =
+        await loadAllPaginatedCards();
+
+      // Re-run card discovery live after pagination (DOM + incremental scroll harvest + API payload)
       const cards = getMasterJiCards();
       const captured = getCapturedBlogs();
       const byTitle = new Map<string, MasterjiAssignmentPayload>();
+      const submittedTitles = new Set<string>(scrolledSubmitted);
 
       const normalizeTitleKey = (t: string) => t.toLowerCase().replace(/\s+/g, " ").trim();
 
-      // 1. Seed with rich captured /blogs API objects first (id, suggestions, diagramIdeas)
+      for (const cardInfo of cards) {
+        if (cardInfo.isSubmitted) {
+          submittedTitles.add(normalizeTitleKey(cardInfo.title));
+        }
+      }
+
+      // 1. Seed with rich captured /blogs API objects (skipping already-submitted entries)
       for (const entry of captured) {
-        byTitle.set(normalizeTitleKey(entry.title), {
+        const key = normalizeTitleKey(entry.title);
+        if (entry.isSubmitted || (entry.submissionsCount ?? 0) > 0 || submittedTitles.has(key)) {
+          submittedTitles.add(key);
+          continue;
+        }
+        byTitle.set(key, {
           masterjiAssignmentId: entry.id,
           title: entry.title,
           cohort: entry.cohort ?? null,
@@ -830,15 +1012,15 @@ function ImportAllButton({ heightPx }: { heightPx: number }) {
         });
       }
 
-      // 2. Merge live DOM cards (preferring rich API payload when normalized title matches)
+      // 2. Merge incrementally harvested DOM cards (preserves virtualized rows that unmounted)
       const payloads: MasterjiAssignmentPayload[] = [];
       const seenIds = new Set<string>();
+      const seenTitles = new Set<string>();
 
-      for (const cardInfo of cards) {
-        const domPayload = extractCardPayload(cardInfo.cardEl);
-        domPayload.title = cardInfo.title || domPayload.title;
-        domPayload.cohort = cardInfo.cohort || domPayload.cohort;
-        const richMatch = byTitle.get(normalizeTitleKey(domPayload.title));
+      const pushMerged = (domPayload: MasterjiAssignmentPayload) => {
+        const tk = normalizeTitleKey(domPayload.title);
+        if (submittedTitles.has(tk)) return;
+        const richMatch = byTitle.get(tk);
         const merged = richMatch
           ? {
               ...domPayload,
@@ -847,22 +1029,39 @@ function ImportAllButton({ heightPx }: { heightPx: number }) {
               dueDate: richMatch.dueDate ?? domPayload.dueDate,
             }
           : domPayload;
-        if (seenIds.has(merged.masterjiAssignmentId)) continue;
+        if (seenIds.has(merged.masterjiAssignmentId) || (tk && seenTitles.has(tk))) return;
         seenIds.add(merged.masterjiAssignmentId);
+        if (tk) seenTitles.add(tk);
         payloads.push(merged);
+      };
+
+      for (const domPayload of scrolledCards.values()) {
+        pushMerged(domPayload);
       }
 
-      // 3. Fallback directly to captured API list if DOM returned 0 cards
-      if (payloads.length === 0) {
-        for (const entry of byTitle.values()) {
-          if (seenIds.has(entry.masterjiAssignmentId)) continue;
-          seenIds.add(entry.masterjiAssignmentId);
-          payloads.push(entry);
-        }
+      for (const cardInfo of cards) {
+        if (cardInfo.isSubmitted) continue;
+        const domPayload = extractCardPayload(cardInfo.cardEl);
+        domPayload.title = cardInfo.title || domPayload.title;
+        domPayload.cohort = cardInfo.cohort || domPayload.cohort;
+        pushMerged(domPayload);
+      }
+
+      // 3. Also include any remaining unsubmitted API-cached items not visible in DOM
+      for (const [key, entry] of byTitle.entries()) {
+        if (submittedTitles.has(key) || seenIds.has(entry.masterjiAssignmentId) || seenTitles.has(key)) continue;
+        seenIds.add(entry.masterjiAssignmentId);
+        seenTitles.add(key);
+        payloads.push(entry);
       }
 
       if (payloads.length === 0) {
-        showToast("No assignment cards found on this page.", "err");
+        showToast(
+          submittedTitles.size > 0
+            ? "No pending assignments left — all loaded cards are submitted."
+            : "No assignment cards found on this page.",
+          submittedTitles.size > 0 ? "ok" : "err",
+        );
         return;
       }
 
@@ -871,7 +1070,7 @@ function ImportAllButton({ heightPx }: { heightPx: number }) {
       );
 
       if (unsyncedPayloads.length === 0) {
-        showToast("All visible assignments are already drafted in InkNode.", "ok");
+        showToast("All pending assignments are already drafted in InkNode.", "ok");
         return;
       }
 
@@ -889,7 +1088,10 @@ function ImportAllButton({ heightPx }: { heightPx: number }) {
       for (let i = 0; i < unsyncedPayloads.length; i += CHUNK_SIZE) {
         const chunk = unsyncedPayloads.slice(i, i + CHUNK_SIZE);
         processed += chunk.length;
-        showToast(`Importing ${processed} of ${unsyncedPayloads.length}...`, "ok");
+        showToast(
+          `Importing ${processed} of ${unsyncedPayloads.length} pending drafts...`,
+          "ok",
+        );
 
         const res = await bridgeApi.importBatch(chunk);
         for (const p of chunk) {
@@ -917,8 +1119,8 @@ function ImportAllButton({ heightPx }: { heightPx: number }) {
       } else {
         showToast(
           totalImported > 0
-            ? `Imported ${totalImported} draft${totalImported === 1 ? "" : "s"} to InkNode`
-            : "All visible assignments are already drafted in InkNode",
+            ? `Imported ${totalImported} pending draft${totalImported === 1 ? "" : "s"} to InkNode`
+            : "All pending assignments are already drafted in InkNode",
           "ok",
         );
       }
@@ -1283,13 +1485,15 @@ function getMasterJiCards() {
     cohort: string;
     submissionsEl: HTMLElement;
     footerEl: HTMLElement;
+    submissionsCount: number;
+    isSubmitted: boolean;
   }> = [];
 
   for (const btn of buttons) {
     if (btn.closest("[data-inknode-injected], [data-inknode-card-pill]")) continue;
     const text = btn.innerText || btn.textContent || "";
-    const subMatches = text.match(/Submissions:\s*\d+/gi) || [];
-    if (subMatches.length !== 1 || !text.includes("Submit")) continue;
+    const subMatches = text.match(/Submissions:\s*(\d+)/gi) || [];
+    if (subMatches.length !== 1 || !/\b(?:Submit|Submitted)\b/i.test(text)) continue;
 
     // Find the exact "Submissions: N" leaf badge
     const allSpans = Array.from(btn.querySelectorAll<HTMLElement>("span, div, p"));
@@ -1297,6 +1501,13 @@ function getMasterJiCards() {
       /^Submissions:\s*\d+$/i.test((el.textContent || "").trim()),
     );
     if (!submissionsEl || !submissionsEl.parentElement) continue;
+
+    const countMatch = (submissionsEl.textContent || "").match(/Submissions:\s*(\d+)/i);
+    const submissionsCount = countMatch ? parseInt(countMatch[1], 10) : 0;
+    const isSubmitted =
+      submissionsCount > 0 ||
+      /Submissions:\s*[1-9]\d*/i.test(text) ||
+      /\bSubmitted\b/i.test(text);
 
     // Extract title from lines of innerText
     const lines = text
@@ -1307,7 +1518,7 @@ function getMasterJiCards() {
       lines.find(
         (l) =>
           l.length > 5 &&
-          !/^(Web Dev Cohort|Cohort|Timeline|Start:|Due:|Submissions:|Submit|Import to InkNode|Drafted in InkNode)/i.test(
+          !/^(Web Dev Cohort|Cohort|Timeline|Start:|Due:|Submissions:|Submit|Submitted|Import to InkNode|Drafted in InkNode)/i.test(
             l,
           ),
       ) || "Untitled Assignment";
@@ -1319,6 +1530,8 @@ function getMasterJiCards() {
       cohort,
       submissionsEl,
       footerEl: submissionsEl.parentElement,
+      submissionsCount,
+      isSubmitted,
     });
   }
 
@@ -1423,7 +1636,19 @@ function injectCardPills() {
   let injectedCount = 0;
 
   for (const cardInfo of cards) {
-    if (cardInfo.footerEl.querySelector("[data-inknode-card-pill]")) {
+    const existingPill = cardInfo.footerEl.querySelector<HTMLElement>("[data-inknode-card-pill]");
+    const payload = extractCardPayload(cardInfo.cardEl);
+    const isSynced = Boolean(getSyncedForAssignment(payload.masterjiAssignmentId, cardInfo.title));
+
+    // Hide "Import to InkNode" on already-submitted cards that aren't drafted in InkNode
+    if (cardInfo.isSubmitted && !isSynced) {
+      if (existingPill) {
+        existingPill.remove();
+      }
+      continue;
+    }
+
+    if (existingPill) {
       continue;
     }
 
@@ -1433,8 +1658,8 @@ function injectCardPills() {
     host.style.display = "inline-flex";
     host.style.alignItems = "center";
     host.style.verticalAlign = "middle";
-    host.style.marginLeft = "auto";
-    host.style.marginRight = "8px";
+    host.style.marginLeft = "8px";
+    host.style.marginRight = "auto";
     host.style.flexShrink = "0";
 
     // Prevent clicks on the pill host from bubbling into the parent HeroUI <button> card
@@ -1446,21 +1671,11 @@ function injectCardPills() {
     host.addEventListener("mousedown", stopPropagation);
     host.addEventListener("click", stopPropagation);
 
-    // Anchor right beside the "Submit" element on the right edge
-    const submitEl = Array.from(cardInfo.footerEl.children).find((child) =>
-      /\bSubmit\b/i.test((child.textContent || "").trim()),
-    );
-    if (submitEl) {
-      submitEl.insertAdjacentElement("beforebegin", host);
-      const { root } = createShadowMount(host);
-      root.render(<CardImportButton card={cardInfo.cardEl} />);
-      alignHostWithSibling(host, submitEl);
-    } else {
-      cardInfo.submissionsEl.insertAdjacentElement("afterend", host);
-      const { root } = createShadowMount(host);
-      root.render(<CardImportButton card={cardInfo.cardEl} />);
-      alignHostWithSibling(host, cardInfo.submissionsEl);
-    }
+    // Snap flush left right beside "Submissions: 0"
+    cardInfo.submissionsEl.insertAdjacentElement("afterend", host);
+    const { root } = createShadowMount(host);
+    root.render(<CardImportButton card={cardInfo.cardEl} />);
+    alignHostWithSibling(host, cardInfo.submissionsEl);
     injectedCount += 1;
   }
 
