@@ -1,0 +1,56 @@
+{
+  "manifest_version": 3,
+  "name": "InkNode × MasterJi",
+  "version": "1.0.0",
+  "description": "Import MasterJi blog assignments into InkNode as structured TipTap drafts and auto-fill published InkNode URLs back into MasterJi.",
+  "permissions": ["cookies", "storage", "activeTab"],
+  "host_permissions": [
+    "https://masterji.co/*",
+    "https://*.masterji.co/*",
+    "https://write-inknode.vercel.app/*",
+    "https://inknode.online/*",
+    "https://inknode-masterji-server.vercel.app/*",
+    "http://localhost:*/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "InkNode × MasterJi",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "background": {
+    "service_worker": "src/background/index.ts",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://masterji.co/*", "https://*.masterji.co/*"],
+      "js": ["src/content/interceptor.ts"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://masterji.co/*", "https://*.masterji.co/*"],
+      "js": ["src/content/masterji.tsx"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://write-inknode.vercel.app/*",
+        "https://inknode.online/*"
+      ],
+      "js": ["src/content/inknode.ts"],
+      "run_at": "document_idle"
+    }
+  ]
+}
