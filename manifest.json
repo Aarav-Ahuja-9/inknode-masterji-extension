@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "InkNode × MasterJi",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Import MasterJi blog assignments into InkNode as structured TipTap drafts and auto-fill published InkNode URLs back into MasterJi.",
   "permissions": ["cookies", "storage", "activeTab"],
   "host_permissions": [
