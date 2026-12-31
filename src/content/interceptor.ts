@@ -192,22 +192,50 @@ declare global {
     };
   }
 
+  function isBlogEndpointUrl(url: string): boolean {
+    return /\/(?:blogs?|assignments?|blog-assignments?)\b/i.test(url);
+  }
+
+  function extractCandidateItems(data: unknown): unknown[] {
+    if (Array.isArray(data)) return data;
+    if (!data || typeof data !== "object") return [];
+    const obj = data as Record<string, unknown>;
+    const directArrays = [
+      obj.data,
+      obj.blogs,
+      obj.assignments,
+      obj.items,
+      obj.results,
+      obj.docs,
+      obj.records,
+    ];
+    for (const candidate of directArrays) {
+      if (Array.isArray(candidate)) return candidate;
+    }
+    if (obj.data && typeof obj.data === "object") {
+      const nested = obj.data as Record<string, unknown>;
+      const nestedArrays = [
+        nested.data,
+        nested.blogs,
+        nested.assignments,
+        nested.items,
+        nested.results,
+        nested.docs,
+        nested.records,
+      ];
+      for (const candidate of nestedArrays) {
+        if (Array.isArray(candidate)) return candidate;
+      }
+      return [obj.data];
+    }
+    return [obj];
+  }
+
   function ingestPayload(url: string, data: unknown) {
-    if (!/\/blogs?\b/i.test(url)) return;
+    if (!isBlogEndpointUrl(url)) return;
     const cache = window.__INKNODE_MASTERJI_CACHE__ ?? (window.__INKNODE_MASTERJI_CACHE__ = {});
 
-    const candidates: unknown[] = [];
-    if (Array.isArray(data)) {
-      candidates.push(...data);
-    } else if (data && typeof data === "object") {
-      const obj = data as Record<string, unknown>;
-      if (Array.isArray(obj.data)) candidates.push(...obj.data);
-      else if (Array.isArray(obj.blogs)) candidates.push(...obj.blogs);
-      else if (Array.isArray(obj.assignments)) candidates.push(...obj.assignments);
-      else if (Array.isArray(obj.items)) candidates.push(...obj.items);
-      else if (obj.data && typeof obj.data === "object") candidates.push(obj.data);
-      else candidates.push(obj);
-    }
+    const candidates = extractCandidateItems(data);
 
     let updated = false;
     const capturedList: CachedEntry[] = [];
@@ -292,6 +320,22 @@ declare global {
         // Ignore storage quota errors
       }
 
+      // Forward clone-safe entries to the ISOLATED content script via postMessage
+      try {
+        const cloneSafe = merged.map(({ raw: _raw, ...rest }) => rest);
+        window.postMessage(
+          {
+            source: "inknode-masterji-interceptor",
+            type: "BLOGS_CAPTURED",
+            url,
+            items: cloneSafe,
+          },
+          "*",
+        );
+      } catch {
+        // Never break host page
+      }
+
       window.dispatchEvent(
         new CustomEvent("inknode:blogs-captured", { detail: merged }),
       );
@@ -334,7 +378,7 @@ declare global {
     const response = await originalFetch(input, init);
     try {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (/\/blogs?\b/i.test(url)) {
+      if (isBlogEndpointUrl(url)) {
         recordBlogsRequest(url, init);
         const clone = response.clone();
         const contentType = clone.headers.get("content-type") ?? "";
@@ -369,7 +413,7 @@ declare global {
   XMLHttpRequest.prototype.send = function patchedSend(body?: Document | XMLHttpRequestBodyInit | null) {
     const xhr = this as XMLHttpRequest & { __inknodeUrl?: string };
     const url = xhr.__inknodeUrl ?? "";
-    if (/\/blogs?\b/i.test(url)) {
+    if (isBlogEndpointUrl(url)) {
       xhr.addEventListener("load", () => {
         try {
           if (xhr.status >= 200 && xhr.status < 300 && xhr.responseText) {

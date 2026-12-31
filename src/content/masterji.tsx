@@ -405,6 +405,42 @@ function notifyCardUpdaters() {
   }
 }
 
+const liveCapturedBlogs = new Map<string, CachedMasterjiBlog>();
+
+function mergeCapturedEntry(
+  target: Map<string, CachedMasterjiBlog>,
+  entry: CachedMasterjiBlog,
+) {
+  if (!entry?.id) return;
+  const prev = target.get(entry.id);
+  if (!prev) {
+    target.set(entry.id, entry);
+    return;
+  }
+  target.set(entry.id, {
+    ...prev,
+    ...entry,
+    submissionsCount: Math.max(
+      prev.submissionsCount ?? 0,
+      entry.submissionsCount ?? 0,
+    ),
+    isSubmitted: Boolean(prev.isSubmitted || entry.isSubmitted),
+    guidelinesText: entry.guidelinesText || prev.guidelinesText,
+    topicsToCover:
+      entry.topicsToCover && entry.topicsToCover.length > 0
+        ? entry.topicsToCover
+        : prev.topicsToCover,
+    suggestions:
+      entry.suggestions && entry.suggestions.length > 0
+        ? entry.suggestions
+        : prev.suggestions,
+    diagramIdeas:
+      entry.diagramIdeas && entry.diagramIdeas.length > 0
+        ? entry.diagramIdeas
+        : prev.diagramIdeas,
+  });
+}
+
 function getCapturedBlogs(): CachedMasterjiBlog[] {
   const fromMap = new Map<string, CachedMasterjiBlog>();
 
@@ -413,7 +449,12 @@ function getCapturedBlogs(): CachedMasterjiBlog[] {
     __INKNODE_MASTERJI_CACHE__?: Record<string, CachedMasterjiBlog>;
   };
 
-  // 1. Read sessionStorage (bridges MAIN-world interceptor to ISOLATED content script!)
+  // 1. Seed from live postMessage captures
+  for (const entry of liveCapturedBlogs.values()) {
+    mergeCapturedEntry(fromMap, entry);
+  }
+
+  // 2. Read sessionStorage (bridges MAIN-world interceptor to ISOLATED content script)
   try {
     const raw = sessionStorage.getItem("inknode:captured_blogs");
     if (raw) {
@@ -421,8 +462,7 @@ function getCapturedBlogs(): CachedMasterjiBlog[] {
       if (Array.isArray(parsed)) {
         for (const item of parsed) {
           if (item && typeof item === "object" && "id" in item && "title" in item) {
-            const entry = item as CachedMasterjiBlog;
-            fromMap.set(entry.id, entry);
+            mergeCapturedEntry(fromMap, item as CachedMasterjiBlog);
           }
         }
       }
@@ -431,17 +471,17 @@ function getCapturedBlogs(): CachedMasterjiBlog[] {
     // Ignore parse/storage errors
   }
 
-  // 2. Also include any in-memory globals if present
+  // 3. Also include any in-memory globals if present
   if (Array.isArray(w.__INKNODE_CAPTURED_BLOGS__)) {
     for (const entry of w.__INKNODE_CAPTURED_BLOGS__) {
-      if (entry?.id) fromMap.set(entry.id, entry);
+      if (entry?.id) mergeCapturedEntry(fromMap, entry);
     }
   }
 
   if (w.__INKNODE_MASTERJI_CACHE__) {
     for (const [key, entry] of Object.entries(w.__INKNODE_MASTERJI_CACHE__)) {
       if (!key.startsWith("title:") && entry?.id) {
-        fromMap.set(entry.id, entry);
+        mergeCapturedEntry(fromMap, entry);
       }
     }
   }
@@ -820,28 +860,55 @@ function getActiveTabTotalCount(): number | null {
   return null;
 }
 
-function findScrollableListContainer(): HTMLElement | null {
-  const candidates = Array.from(
-    document.querySelectorAll<HTMLElement>(
-      "div, section, main, article, [data-radix-scroll-area-viewport]",
-    ),
-  );
-  let best: HTMLElement | null = null;
-  let bestDelta = 0;
+function findFirstBlogCardElement(): HTMLElement | null {
+  const cards = getMasterJiCards();
+  if (cards.length > 0 && cards[0].cardEl) {
+    return cards[0].cardEl;
+  }
 
+  const byAttr = document.querySelector<HTMLElement>("[data-blog-id]");
+  if (byAttr) return byAttr;
+
+  const candidates = document.querySelectorAll<HTMLElement>("div, article, section");
   for (const el of candidates) {
-    if (el === document.body || el === document.documentElement) continue;
     if (el.closest("[data-inknode-injected], [data-inknode-card-pill]")) continue;
-    if (el.scrollHeight <= el.clientHeight + 20) continue;
-    const style = window.getComputedStyle(el);
-    if (!/(auto|scroll)/.test(style.overflowY)) continue;
-    const delta = el.scrollHeight - el.clientHeight;
-    if (delta > bestDelta) {
-      bestDelta = delta;
-      best = el;
+    const text = el.textContent || "";
+    if (/\bSubmissions?\s*:\s*\d+/i.test(text) || /\bSubmit\b/i.test(text)) {
+      if (el.children.length > 0 && el.offsetHeight > 80 && el.offsetHeight < 900) {
+        return el;
+      }
     }
   }
-  return best;
+  return null;
+}
+
+function findScrollableListContainer(): HTMLElement | null {
+  const startCard = findFirstBlogCardElement();
+  let el: HTMLElement | null = startCard?.parentElement ?? null;
+
+  while (el && el !== document.body && el !== document.documentElement) {
+    if (!el.closest("[data-inknode-injected], [data-inknode-card-pill]")) {
+      const style = window.getComputedStyle(el);
+      const isScrollableY = /(auto|scroll)/.test(style.overflowY);
+      if (isScrollableY && el.scrollHeight > el.clientHeight + 20) {
+        logDebug(
+          "Found scrollable card container via ancestor walk:",
+          el.tagName,
+          el.className,
+          { scrollHeight: el.scrollHeight, clientHeight: el.clientHeight },
+        );
+        return el;
+      }
+    }
+    el = el.parentElement;
+  }
+
+  const docScroller = (document.scrollingElement as HTMLElement | null) || document.documentElement;
+  logDebug("Falling back to document.scrollingElement for pagination scroll:", {
+    scrollHeight: docScroller?.scrollHeight,
+    clientHeight: docScroller?.clientHeight,
+  });
+  return null;
 }
 
 interface ProgressiveScrapeResult {
@@ -859,7 +926,15 @@ async function loadAllPaginatedCards(): Promise<ProgressiveScrapeResult> {
     innerContainer ||
     (document.scrollingElement as HTMLElement | null) ||
     document.documentElement;
-  const initialScrollTop = innerContainer ? innerContainer.scrollTop : window.scrollY;
+
+  const getScrollTop = () => (innerContainer ? innerContainer.scrollTop : window.scrollY);
+  const setScrollTop = (top: number) => {
+    if (innerContainer) {
+      innerContainer.scrollTop = top;
+    } else {
+      window.scrollTo({ top, behavior: "auto" });
+    }
+  };
 
   const collected = new Map<string, MasterjiAssignmentPayload>();
   const submittedTitles = new Set<string>();
@@ -901,16 +976,77 @@ async function loadAllPaginatedCards(): Promise<ProgressiveScrapeResult> {
   // Harvest whatever is already mounted before scrolling
   harvestVisibleCards();
 
-  let bottomHits = 0;
-  let lastTop = -1;
-  const STEP_PX = 400;
-  const MAX_STEPS = 80;
+  const getTotalDiscoveredCount = () => {
+    const apiItems = getCapturedBlogs();
+    const seen = new Set<string>();
+    for (const k of collected.keys()) seen.add(k);
+    for (const tk of submittedTitles) seen.add(`sub:${tk}`);
+    for (const item of apiItems) {
+      const tk = normalizeTitleKey(item.title || "");
+      seen.add(item.isSubmitted || (item.submissionsCount ?? 0) > 0 ? `sub:${tk}` : item.id || tk);
+    }
+    return seen.size;
+  };
+
+  const getEffectiveKnownCount = () =>
+    Math.max(collected.size + submittedTitles.size, getTotalDiscoveredCount());
+
+  // Wait up to maxWaitMs (polling every 250ms + MutationObserver) for new cards/scrollHeight
+  const waitForPaginationSettle = async (
+    prevScrollHeight: number,
+    prevCount: number,
+    maxWaitMs = 2500,
+  ): Promise<boolean> => {
+    let mutated = false;
+    const observeRoot = innerContainer || document.body;
+    const observer = new MutationObserver(() => {
+      mutated = true;
+    });
+    try {
+      observer.observe(observeRoot, { childList: true, subtree: true });
+    } catch {
+      // Ignore observe errors
+    }
+
+    const pollMs = 250;
+    const maxPolls = Math.ceil(maxWaitMs / pollMs);
+    try {
+      for (let i = 0; i < maxPolls; i++) {
+        await wait(pollMs);
+        scheduleScan();
+        harvestVisibleCards();
+        const nextScrollHeight = scroller.scrollHeight;
+        const nextCount = getEffectiveKnownCount();
+        if (nextScrollHeight > prevScrollHeight + 10 || nextCount > prevCount) {
+          logDebug("Pagination fetch settled with new items:", {
+            prevScrollHeight,
+            nextScrollHeight,
+            prevCount,
+            nextCount,
+          });
+          return true;
+        }
+        if (mutated && i >= 2) {
+          mutated = false;
+        }
+      }
+      return false;
+    } finally {
+      observer.disconnect();
+    }
+  };
+
+  let idleBottomCycles = 0;
+  const MAX_IDLE_BOTTOM_CYCLES = 2;
+  const MAX_STEPS = 120;
+  let verifiedScrollMoved = false;
 
   for (let step = 0; step < MAX_STEPS; step++) {
-    if (
-      targetTotal !== null &&
-      collected.size + submittedTitles.size >= targetTotal
-    ) {
+    if (targetTotal !== null && getEffectiveKnownCount() >= targetTotal) {
+      logDebug("All Live target items discovered:", {
+        targetTotal,
+        known: getEffectiveKnownCount(),
+      });
       break;
     }
 
@@ -922,46 +1058,58 @@ async function loadAllPaginatedCards(): Promise<ProgressiveScrapeResult> {
     });
 
     if (loadMoreBtn) {
+      const prevHeight = scroller.scrollHeight;
+      const prevCount = getEffectiveKnownCount();
       loadMoreBtn.click();
-      await wait(300);
-      scheduleScan();
-      harvestVisibleCards();
-      bottomHits = 0;
+      await waitForPaginationSettle(prevHeight, prevCount, 2500);
+      idleBottomCycles = 0;
       continue;
     }
 
-    const currentTop = innerContainer ? innerContainer.scrollTop : window.scrollY;
-    const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-    const nextTop = Math.min(maxTop, currentTop + STEP_PX);
+    const beforeTop = getScrollTop();
+    const beforeHeight = scroller.scrollHeight;
+    const beforeCount = getEffectiveKnownCount();
+    const stepPx = Math.max(300, Math.floor(scroller.clientHeight * 0.75));
+    const maxTop = Math.max(0, beforeHeight - scroller.clientHeight);
+    const nextTop = Math.min(maxTop, beforeTop + stepPx);
 
-    if (innerContainer) {
-      innerContainer.scrollTop = nextTop;
-    } else {
-      window.scrollTo({ top: nextTop, behavior: "auto" });
-    }
-
-    await wait(200);
+    setScrollTop(nextTop);
+    await wait(250);
     scheduleScan();
     harvestVisibleCards();
 
-    const afterTop = innerContainer ? innerContainer.scrollTop : window.scrollY;
-    const atBottom = afterTop + scroller.clientHeight >= scroller.scrollHeight - 8;
-
-    if (atBottom || afterTop === lastTop) {
-      bottomHits += 1;
-      if (bottomHits >= 2) break;
-    } else {
-      bottomHits = 0;
+    const afterTop = getScrollTop();
+    if (!verifiedScrollMoved && afterTop > beforeTop) {
+      verifiedScrollMoved = true;
+      logDebug("Verified scroll container moves:", { beforeTop, afterTop, stepPx });
     }
-    lastTop = afterTop;
+
+    const atBottom = afterTop + scroller.clientHeight >= scroller.scrollHeight - 10;
+    const stuckAtMax = afterTop === beforeTop && maxTop > 0;
+
+    if (atBottom || stuckAtMax || maxTop === 0) {
+      const grew = await waitForPaginationSettle(beforeHeight, beforeCount, 2500);
+      if (grew) {
+        idleBottomCycles = 0;
+      } else {
+        idleBottomCycles += 1;
+        logDebug("Bottom wait cycle unchanged:", {
+          idleBottomCycles,
+          scrollHeight: scroller.scrollHeight,
+          collectedCount: collected.size,
+          effectiveKnown: getEffectiveKnownCount(),
+        });
+        if (idleBottomCycles >= MAX_IDLE_BOTTOM_CYCLES) {
+          break;
+        }
+      }
+    } else {
+      idleBottomCycles = 0;
+    }
   }
 
-  // Smoothly restore the user's original scroll position
-  if (innerContainer) {
-    innerContainer.scrollTo({ top: initialScrollTop, behavior: "smooth" });
-  } else {
-    window.scrollTo({ top: initialScrollTop, behavior: "smooth" });
-  }
+  // Restore scroll position back to the top
+  setScrollTop(0);
 
   return { collected, submittedTitles };
 }
@@ -1892,6 +2040,30 @@ window.addEventListener("inknode:masterji-cache-updated", () => {
 window.addEventListener("inknode:blogs-captured", () => {
   notifyCardUpdaters();
   scheduleScan();
+});
+window.addEventListener("message", (event: MessageEvent) => {
+  if (event.source !== window) return;
+  const data = event.data as {
+    source?: string;
+    type?: string;
+    items?: CachedMasterjiBlog[];
+  } | null;
+  if (
+    !data ||
+    data.source !== "inknode-masterji-interceptor" ||
+    data.type !== "BLOGS_CAPTURED"
+  ) {
+    return;
+  }
+  if (Array.isArray(data.items) && data.items.length > 0) {
+    for (const item of data.items) {
+      if (item && typeof item === "object" && item.id) {
+        mergeCapturedEntry(liveCapturedBlogs, item);
+      }
+    }
+    notifyCardUpdaters();
+    scheduleScan();
+  }
 });
 
 // React instantaneously when user signs in/out of InkNode in another tab
