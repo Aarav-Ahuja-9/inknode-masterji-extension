@@ -726,10 +726,16 @@ function extractCardPayload(card: Element): MasterjiAssignmentPayload {
   const categoryTag = cached?.categoryTag ?? extractCategoryTag(card);
   const dueMatch = (card.textContent || "").match(/due(?:\s+on|\s+date)?\s*[:\-]?\s*([A-Za-z0-9,\s/-]{4,24})/i);
 
+  const resolvedId = cached?.id || explicitId || slugIdFromTitle(title);
+  const resolvedBatch = cached?.cohort ?? cohortEl?.textContent?.trim() ?? null;
+
   return {
-    masterjiAssignmentId: cached?.id || explicitId || slugIdFromTitle(title),
+    masterjiAssignmentId: resolvedId,
+    source: "masterji",
+    externalId: resolvedId,
+    batchName: resolvedBatch,
     title: cached?.title || title,
-    cohort: cached?.cohort ?? cohortEl?.textContent?.trim() ?? null,
+    cohort: resolvedBatch,
     categoryTag,
     dueDate: cached?.dueDate ?? dueMatch?.[1]?.trim() ?? null,
     guidelinesText: cached?.guidelinesText ?? "",
@@ -806,10 +812,16 @@ function extractModalPayload(modal: Element): MasterjiAssignmentPayload {
   const categoryTag = cached?.categoryTag ?? extractCategoryTag(modal);
   const dueMatch = fullText.match(/due(?:\s+on|\s+date)?\s*[:\-]?\s*([A-Za-z0-9,\s/-]{4,24})/i);
 
+  const modalResolvedId = cached?.id || slugIdFromTitle(title);
+  const modalResolvedBatch = cached?.cohort ?? cohortEl?.textContent?.trim() ?? null;
+
   return {
-    masterjiAssignmentId: cached?.id || slugIdFromTitle(title),
+    masterjiAssignmentId: modalResolvedId,
+    source: "masterji",
+    externalId: modalResolvedId,
+    batchName: modalResolvedBatch,
     title: cached?.title || title,
-    cohort: cached?.cohort ?? cohortEl?.textContent?.trim() ?? null,
+    cohort: modalResolvedBatch,
     categoryTag,
     dueDate: cached?.dueDate ?? dueMatch?.[1]?.trim() ?? null,
     guidelinesText,
@@ -1149,6 +1161,9 @@ function ImportAllButton({ heightPx }: { heightPx: number }) {
         }
         byTitle.set(key, {
           masterjiAssignmentId: entry.id,
+          source: "masterji",
+          externalId: entry.id,
+          batchName: entry.cohort ?? null,
           title: entry.title,
           cohort: entry.cohort ?? null,
           categoryTag: entry.categoryTag ?? null,

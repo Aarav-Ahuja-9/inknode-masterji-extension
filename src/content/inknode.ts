@@ -165,3 +165,101 @@ observer.observe(document.documentElement, {
 });
 
 scanAndInject();
+
+const EXTENSION_VERSION = "1.0.3";
+
+function getGlobalWindow(): Window & {
+  __INKNODE_EXTENSION__?: { installed: boolean; connected: boolean; version: string };
+  __INKNODE_EXTENSION_MASTERJI__?: boolean;
+} {
+  return window as Window & {
+    __INKNODE_EXTENSION__?: { installed: boolean; connected: boolean; version: string };
+    __INKNODE_EXTENSION_MASTERJI__?: boolean;
+  };
+}
+
+function publishExtensionStatus(connected: boolean): void {
+  const status = {
+    installed: true,
+    connected,
+    version: EXTENSION_VERSION,
+  };
+  try {
+    getGlobalWindow().__INKNODE_EXTENSION__ = status;
+    getGlobalWindow().__INKNODE_EXTENSION_MASTERJI__ = connected;
+  } catch {
+  }
+  try {
+    document.documentElement.dataset.inknodeExtension = connected ? "connected" : "installed";
+  } catch {
+  }
+  try {
+    if (connected) {
+      localStorage.setItem("inknode_masterji_enabled", "true");
+    } else {
+      localStorage.removeItem("inknode_masterji_enabled");
+    }
+  } catch {
+  }
+  try {
+    window.dispatchEvent(
+      new CustomEvent("inknode:masterji-synced", {
+        detail: { installed: true, connected, version: EXTENSION_VERSION },
+      }),
+    );
+  } catch {
+  }
+  try {
+    window.postMessage(
+      {
+        type: "INKNODE_EXTENSION_PONG",
+        installed: true,
+        connected,
+        version: EXTENSION_VERSION,
+      },
+      "*",
+    );
+  } catch {
+  }
+}
+
+async function resolveExtensionConnected(): Promise<boolean> {
+  try {
+    if (typeof chrome !== "undefined" && chrome.storage?.local) {
+      const stored = await chrome.storage.local.get(["inknodeAuthUser"]);
+      if (stored?.inknodeAuthUser) {
+        return true;
+      }
+    }
+  } catch {
+  }
+  try {
+    const meRes = await bridgeApi.getMe();
+    return Boolean(meRes.ok && meRes.data?.user?.id);
+  } catch {
+    return false;
+  }
+}
+
+async function syncExtensionHandshake(): Promise<void> {
+  const connected = await resolveExtensionConnected();
+  publishExtensionStatus(connected);
+}
+
+window.addEventListener("message", (event) => {
+  if (event.source !== window) return;
+  const payload = event.data as { type?: string } | null;
+  if (payload?.type === "INKNODE_PING_EXTENSION") {
+    void syncExtensionHandshake();
+  }
+});
+
+void syncExtensionHandshake();
+
+if (typeof chrome !== "undefined" && chrome.storage?.onChanged) {
+  chrome.storage.onChanged.addListener((changes) => {
+    if (changes.inknodeAuthUser || changes.syncedDrafts || changes.queuedLinks) {
+      void syncExtensionHandshake();
+    }
+  });
+}

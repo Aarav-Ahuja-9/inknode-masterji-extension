@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "InkNode × MasterJi",
-  "version": "1.0.3",
-  "description": "Import MasterJi blog assignments into InkNode as structured TipTap drafts and auto-fill published InkNode URLs back into MasterJi.",
+  "version": "1.0.4",
+  "description": "Beta — Import MasterJi blog assignments into InkNode as structured TipTap drafts and auto-fill published InkNode URLs back into MasterJi.",
   "permissions": ["cookies", "storage", "activeTab"],
   "host_permissions": [
     "https://masterji.co/*",
@@ -49,7 +49,8 @@
       "matches": [
         "https://write-inknode.vercel.app/*",
         "https://inknode.online/*",
-        "https://*.inknode.online/*"
+        "https://*.inknode.online/*",
+        "http://localhost:*/*"
       ],
       "js": ["src/content/inknode.ts"],
       "run_at": "document_idle"

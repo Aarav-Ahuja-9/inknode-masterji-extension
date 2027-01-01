@@ -7,6 +7,9 @@ export type SuggestionItem =
 
 export interface MasterjiAssignmentPayload {
   masterjiAssignmentId: string;
+  source?: "masterji";
+  externalId?: string;
+  batchName?: string | null;
   title: string;
   cohort?: string | null;
   categoryTag?: string | null;

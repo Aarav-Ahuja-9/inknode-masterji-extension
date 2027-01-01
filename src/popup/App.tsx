@@ -208,6 +208,7 @@ export default function App() {
           <div className="brand-text">
             <h1>InkNode</h1>
             <span className="brand-sub">× MasterJi</span>
+            <span className="beta-badge">BETA</span>
           </div>
         </div>
         <button
